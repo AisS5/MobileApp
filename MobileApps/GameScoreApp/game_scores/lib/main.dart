@@ -3,17 +3,18 @@ import 'dart:ui';
 import 'game_model.dart';
 import 'cat_lady.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'dart:async';
+
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Supabase.initialize(
-    url: 'http://10.0.2.2:54321',
+    url: 'http://10.0.2.:54321',
     //url: 'https://wbvdhxzjcmzlsohsderr.supabase.co',
     publishableKey: 'sb_publishable_IOh-t-a87B1t2r6ROoLrgw_fJ34xVVD',
   );
   runApp(const MyApp());
 }
-
 final supabase = Supabase.instance.client;
 
 void checkConnection() async {
@@ -55,17 +56,13 @@ class MyApp extends StatelessWidget {
       ),
       home: StreamBuilder<AuthState>(
         stream: supabase.auth.onAuthStateChange,
-        builder: (context, asyncSnapshot) {
-          final session = supabase.auth.currentSession;
-          if(session != null){
-            return const HomeScreen();
-          }else{
-            return const AuthScreen();
-          }
-        }
-        
+        builder: (context, snapshot) {
+          final session = snapshot.hasData
+              ? snapshot.data!.session
+              : supabase.auth.currentSession;
+          return session == null ? const AuthScreen() : const HomeScreen();
+        },
       ),
-      
     );
   }
 }
@@ -93,6 +90,15 @@ class _HomeScreenState extends State<HomeScreen>{
     setState((){
       displayedGames = filteredGames;
     });
+  }
+
+  Future<void> _handleSignOut(BuildContext context) async {
+    try{
+      await supabase.auth.signOut();
+    } catch(e){
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error signing out')));
+    }
   }
 
   @override
@@ -164,9 +170,7 @@ class _HomeScreenState extends State<HomeScreen>{
           IconButton(
             icon: const Icon(Icons.logout),
             tooltip: 'Sign Out',
-            onPressed: () async {
-              await supabase.auth.signOut();
-            },
+            onPressed: () => _handleSignOut(context),
           ),
       ],
     ),
@@ -177,50 +181,133 @@ class _HomeScreenState extends State<HomeScreen>{
 
 class AuthScreen extends StatefulWidget { 
   const AuthScreen({super.key});
-
   @override 
   State<AuthScreen> createState() => _AuthScreenState();
-
 }
+
 class _AuthScreenState extends State<AuthScreen>{
+
+  Timer? _debounce;
+  String? _usernameErorr;
+  bool _isCheckingUsername = false;
+  bool _isUsernameAvailable = false;
+
+  void _onUsernameChanged(String value){
+    _debounce?.cancel();
+    final formatError = UsernameValidCheck.validateFormat(value);
+    if(formatError != null){
+      setState((){
+        _usernameErorr = formatError;
+        _isCheckingUsername = false;
+        _isUsernameAvailable = false;
+      });
+      return;
+    }
+    setState((){
+      _usernameErorr = null;
+      _isCheckingUsername = true;
+      _isUsernameAvailable = false;
+    });
+    _debounce = Timer(const Duration(milliseconds: 500), () async {
+      final candiate = value.trim();
+      try{
+        final existing = await supabase.from('profiles').select('id').eq('username', candiate).maybeSingle();
+        if(!mounted || _nameController.text.trim() != candiate) return;
+        setState((){
+          _isCheckingUsername = false;
+          if(existing != null){
+            _usernameErorr = 'This username is already taken';
+            _isUsernameAvailable = false;
+          } else {
+            _usernameErorr = null;
+            _isUsernameAvailable = true;
+          }
+        });
+      } catch(_){
+        if(!mounted) return;
+        setState((){
+          _isCheckingUsername = false;
+        });
+      }
+    });
+  }
+
   bool _isSignUp = false;
   bool _isLoading = false; 
 
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _nameController = TextEditingController();
-
-  Future<void> _authenticate() async {
-    setState(() => _isLoading = true);
-    try{ 
-      if(_isSignUp){ 
-        if(_nameController.text.trim().isEmpty){
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter a Username')));
-          setState(() => _isLoading = false);
-          return;
-        }
-        await supabase.auth.signUp(
-          email: _emailController.text.trim(),
-          password: _passwordController.text.trim(),
-          data: {'username': _nameController.text.trim()},
-        );
-      }else {
-        await supabase.auth.signInWithPassword(
-          email: _emailController.text.trim(),
-          password: _passwordController.text.trim(),
-        );
+    
+    bool _isDuplicateUsernameError(Object error) {
+      if(error is PostgrestException && error.code == '23505'){
+        return true;
       }
-    } catch(e) {
-      if(!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error: $e')),
-      );
-    } finally {
-      if(mounted) {
-        setState(() => _isLoading = false);
+      final message = error.toString().toLowerCase();
+      return message.contains('23505') || message.contains('profile_username_key') || message.contains('duplicate key');
+    }
+
+    Future<void> _authenticate() async {
+      setState((){
+        _isLoading = true;
+        _usernameErorr = null;
+      });
+
+      try{ 
+        if(_isSignUp){ 
+          final username = _nameController.text.trim();
+          final formatError = UsernameValidCheck.validateFormat(username);
+          if(formatError != null){
+            if(!mounted) return;
+            setState((){
+              _usernameErorr = formatError;
+              _isCheckingUsername = false;
+              _isUsernameAvailable = false;
+            });
+            return;
+          }
+
+          final existing = await supabase.from('profiles').select('id').eq('username', username).maybeSingle();
+          if(existing != null){
+            if(!mounted) return;
+            setState((){
+              _usernameErorr = 'Username taken';
+              _isUsernameAvailable = false; 
+              _isLoading = false; 
+            });
+            return;
+          }
+
+          await supabase.auth.signUp(email: _emailController.text.trim(), password: _passwordController.text.trim(), data: {'username': username});
+        } else {
+          await supabase.auth.signInWithPassword(email: _emailController.text.trim(), password: _passwordController.text.trim());
+        }
+      } catch(e) {
+        if(!mounted) return;
+        if(_isSignUp && _isDuplicateUsernameError(e)){
+          setState(() {
+            _usernameErorr = 'Username taken';
+            _isUsernameAvailable = false;
+          });
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e')),);
+        }
+      } finally {
+        if(mounted) {
+          setState(()=> _isLoading = false);
+        }
       }
     }
-  }
+
+    @override
+    void dispose(){
+      _debounce?.cancel();
+      _emailController.dispose();
+      _passwordController.dispose();
+      _nameController.dispose();
+      super.dispose();
+    }
+  
 
   @override
   Widget build(BuildContext context){
@@ -238,7 +325,23 @@ class _AuthScreenState extends State<AuthScreen>{
               if(_isSignUp)
                 TextField(
                   controller: _nameController,
-                  decoration: const InputDecoration(labelText: 'Username'),
+                  onChanged: _onUsernameChanged,
+                  textInputAction: TextInputAction.next,
+                  decoration: InputDecoration(labelText: 'Username',
+                    errorText: _usernameErorr, 
+                    suffixIcon: _isCheckingUsername
+                      ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : _isUsernameAvailable && _usernameErorr == null
+                      ? const Icon(Icons.check_circle, color: Colors.green)
+                      : null,
+                  ),
                 ),
               TextField(
                 controller: _emailController,
@@ -272,9 +375,22 @@ class _AuthScreenState extends State<AuthScreen>{
   }
 }
 
-
-
+class UsernameValidCheck {
+  static final _usernameRegex = RegExp(r'^[a-zA-Z0-9_]{3,20}$');
+  static String? validateFormat(String raw){
+    final value = raw.trim();
+    if(value.isEmpty){
+      return 'Please enter a username';
+    }
+    if(value.length > 20){
+      return 'Username must be fewer than 20 characters';
+    }
+    if(!_usernameRegex.hasMatch(value)){
+    return 'Use only letters, numbers, and underscores';
+    }
+    return null;
+  }
+}
 
 
     
-
