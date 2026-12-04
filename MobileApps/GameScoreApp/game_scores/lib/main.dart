@@ -4,17 +4,27 @@ import 'game_model.dart';
 import 'cat_lady.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'dart:async';
+import 'repositories/profile_repo.dart';
+import 'controllers/profile_controller.dart';
 
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Supabase.initialize(
-    url: 'http://10.0.2.:54321',
+    url: 'http://10.0.2.2:54429',
     //url: 'https://wbvdhxzjcmzlsohsderr.supabase.co',
     publishableKey: 'sb_publishable_IOh-t-a87B1t2r6ROoLrgw_fJ34xVVD',
   );
-  runApp(const MyApp());
+  final profileRepository = ProfileRepository(supabase);
+  final profileController = ProfileController(profileRepository);
+  final dependencies = AppDependencies(
+    profileRepository: profileRepository,
+    profileController: profileController,
+  );
+
+  runApp(MyApp(dependencies: dependencies));
 }
+
 final supabase = Supabase.instance.client;
 
 void checkConnection() async {
@@ -23,6 +33,20 @@ void checkConnection() async {
     debugPrint('Supabase connection successful');
   } catch(e){
     debugPrint('Supabase connection failed: $e');
+  }
+}
+
+class AppDependencies {
+  final ProfileRepository profileRepository;
+  final ProfileController profileController;
+
+  AppDependencies({
+    required this.profileRepository,
+    required this.profileController
+  });
+
+  void dispose() {
+    profileController.dispose();
   }
 }
 
@@ -39,11 +63,11 @@ const List<Game> games = [
       Game(id: 'cat_lady', name: 'Cat Lady'), 
       Game(id: 'scrabble', name: 'Scrabble'), 
       Game(id: 'ticket_to_ride', name: 'Ticket to Ride'), 
-      
     ];
 
 class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+  final AppDependencies dependencies;
+  const MyApp({super.key, required this.dependencies});
 
   @override
   Widget build(BuildContext context) {
@@ -60,7 +84,7 @@ class MyApp extends StatelessWidget {
           final session = snapshot.hasData
               ? snapshot.data!.session
               : supabase.auth.currentSession;
-          return session == null ? const AuthScreen() : const HomeScreen();
+          return session == null ? AuthScreen(dependencies: dependencies) : HomeScreen(dependencies: dependencies);
         },
       ),
     );
@@ -68,10 +92,13 @@ class MyApp extends StatelessWidget {
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  final AppDependencies dependencies;
+  const HomeScreen({super.key, required this.dependencies});
   @override
   State<HomeScreen> createState() => _HomeScreenState();
+
 }
+
 
 class _HomeScreenState extends State<HomeScreen>{
   List<Game> displayedGames = [];
@@ -79,7 +106,12 @@ class _HomeScreenState extends State<HomeScreen>{
   void initState(){
     super.initState();
     displayedGames = games;
+    final controller = widget.dependencies.profileController;
+    if (controller.username == null) {
+      controller.loadUserProfile();
+    }
   }
+
   void _searchFilter(String query){
     List<Game> filteredGames = [];
     if(query.isEmpty){
@@ -92,23 +124,41 @@ class _HomeScreenState extends State<HomeScreen>{
     });
   }
 
-  Future<void> _handleSignOut(BuildContext context) async {
-    try{
+  Future<void> _handleSignOut() async {
+    try {
       await supabase.auth.signOut();
-    } catch(e){
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error signing out')));
+      widget.dependencies.profileController.clear();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error signing out: $e')),
+      );
     }
   }
 
+
   @override
   Widget build(BuildContext context){
+    final controller = widget.dependencies.profileController;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('GAMES'),
+        title: AnimatedBuilder(
+          animation: controller,
+          builder: (context, child) {
+            final username = controller.username;
+            return Text(username == null ? 'Welcome' : 'Welcome, $username');
+          },
+          
+        ),
+        actions: [
+          IconButton(
+            onPressed: _handleSignOut,
+            icon: const Icon(Icons.logout),
+          ),
+        ],
         backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-
       ),
+      
       body: Column(
         children: [
           Padding(
@@ -122,7 +172,6 @@ class _HomeScreenState extends State<HomeScreen>{
                   borderRadius: BorderRadius.circular(20.0)
                 ), 
               ),
-             
             ),
           ),
           Expanded(
@@ -167,25 +216,22 @@ class _HomeScreenState extends State<HomeScreen>{
               },
             ),
           ),
-          IconButton(
-            icon: const Icon(Icons.logout),
-            tooltip: 'Sign Out',
-            onPressed: () => _handleSignOut(context),
-          ),
       ],
-    ),
+    ),  
   );
   }
 }
   
 
 class AuthScreen extends StatefulWidget { 
-  const AuthScreen({super.key});
+  final AppDependencies dependencies;
+  const AuthScreen({super.key, required this.dependencies});
   @override 
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
 class _AuthScreenState extends State<AuthScreen>{
+
 
   Timer? _debounce;
   String? _usernameErorr;
@@ -211,17 +257,12 @@ class _AuthScreenState extends State<AuthScreen>{
     _debounce = Timer(const Duration(milliseconds: 500), () async {
       final candiate = value.trim();
       try{
-        final existing = await supabase.from('profiles').select('id').eq('username', candiate).maybeSingle();
+        final existing = await widget.dependencies.profileRepository.isUsernameTaken(candiate);
         if(!mounted || _nameController.text.trim() != candiate) return;
         setState((){
           _isCheckingUsername = false;
-          if(existing != null){
-            _usernameErorr = 'This username is already taken';
-            _isUsernameAvailable = false;
-          } else {
-            _usernameErorr = null;
-            _isUsernameAvailable = true;
-          }
+          _isUsernameAvailable = !existing;
+          _usernameErorr =  existing ? 'Username taken' : null;
         });
       } catch(_){
         if(!mounted) return;
@@ -267,8 +308,8 @@ class _AuthScreenState extends State<AuthScreen>{
             return;
           }
 
-          final existing = await supabase.from('profiles').select('id').eq('username', username).maybeSingle();
-          if(existing != null){
+          final existing = await widget.dependencies.profileRepository.isUsernameTaken(username);
+          if(existing){
             if(!mounted) return;
             setState((){
               _usernameErorr = 'Username taken';
@@ -392,5 +433,64 @@ class UsernameValidCheck {
   }
 }
 
+class AuthRouter extends StatefulWidget {
+  final AppDependencies dependencies;
+
+  const AuthRouter({super.key, required this.dependencies});
+  @override 
+  State<AuthRouter> createState()=> _AuthRouterState();
+}
+
+class _AuthRouterState extends State<AuthRouter> {
+  bool _hasNavigated = false;
+
+  @override
+  void initState(){
+    super.initState();
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || _hasNavigated) return;
+      _hasNavigated = true;
+
+      final session = supabase.auth.currentSession;
+      if(session != null){
+        await widget.dependencies.profileController.loadUserProfile();
+      }
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(
+          builder: (_) => session != null
+              ? HomeScreen(dependencies: widget.dependencies)
+              : AuthScreen(dependencies: widget.dependencies),
+        ),
+      );
+    });
+
+    supabase.auth.onAuthStateChange.listen((data) async {
+      if (!mounted) return;
+      final event = data.event;
+
+      if (event == AuthChangeEvent.signedIn) {
+        await widget.dependencies.profileController.loadUserProfile();
+        if (!mounted) return;
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => HomeScreen(dependencies: widget.dependencies)),
+        );
+      } else if (event == AuthChangeEvent.signedOut) {
+        widget.dependencies.profileController.clear();
+        if (!mounted) return;
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => AuthScreen(dependencies: widget.dependencies)),
+        );
+      }
+    });
+  }
+    @override
+    Widget build(BuildContext context) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    } 
+  }
 
     
